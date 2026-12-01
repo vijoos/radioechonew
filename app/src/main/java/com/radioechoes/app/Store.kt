@@ -6,14 +6,19 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.net.Uri
 import android.os.Environment
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.setValue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
-/** Everything the app remembers: favourites, history, resume positions, downloads. */
+/** Everything the app remembers: favourites, history, playlists, resume positions, downloads, settings. */
 object Store {
     private lateinit var app: Application
     private lateinit var sp: SharedPreferences
@@ -22,12 +27,23 @@ object Store {
     val favSeries = mutableStateListOf<String>()
     val history = mutableStateListOf<Episode>()
     val downloads = mutableStateListOf<DownloadEntry>()
+    val playlists = mutableStateListOf<Playlist>()
+    val played = mutableStateMapOf<Int, Boolean>()
+
+    /** 0 = match phone, 1 = light, 2 = dark */
+    var themeMode by mutableIntStateOf(2)
+        private set
+    var textScale by mutableFloatStateOf(1f)
+        private set
 
     fun init(a: Application) {
         app = a
         sp = a.getSharedPreferences("radioechoes", Context.MODE_PRIVATE)
         favorites.addAll(readEpisodes("fav"))
         history.addAll(readEpisodes("hist"))
+        themeMode = sp.getInt("theme", 2)
+        textScale = sp.getFloat("textScale", 1f)
+        sp.getString("played", "").orEmpty().split(',').mapNotNull { it.toIntOrNull() }.forEach { played[it] = true }
         try {
             val arr = JSONArray(sp.getString("favSeries", "[]"))
             for (i in 0 until arr.length()) favSeries.add(arr.getString(i))
@@ -39,7 +55,27 @@ object Store {
                 downloads.add(DownloadEntry(episodeFrom(o.getJSONObject("ep")), o.getLong("dm"), o.getString("path"), o.optBoolean("done")))
             }
         } catch (e: Exception) { }
+        try {
+            val arr = JSONArray(sp.getString("playlists", "[]"))
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val eps = o.getJSONArray("eps")
+                playlists.add(Playlist(o.getString("name"), (0 until eps.length()).map { episodeFrom(eps.getJSONObject(it)) }))
+            }
+        } catch (e: Exception) { }
         reconcileDownloads()
+    }
+
+    // ---------- settings ----------
+
+    fun setTheme(mode: Int) {
+        themeMode = mode
+        sp.edit().putInt("theme", mode).apply()
+    }
+
+    fun setTextScale(scale: Float) {
+        textScale = scale
+        sp.edit().putFloat("textScale", scale).apply()
     }
 
     // ---------- json helpers ----------
@@ -83,7 +119,7 @@ object Store {
         sp.edit().putString("favSeries", a.toString()).apply()
     }
 
-    // ---------- history & resume ----------
+    // ---------- history, played marks & resume ----------
 
     fun addHistory(ep: Episode) {
         history.removeAll { it.id == ep.id }
@@ -94,13 +130,64 @@ object Store {
 
     fun position(id: Int): Long = sp.getLong("p$id", 0L)
 
+    fun isPlayed(id: Int): Boolean = played.containsKey(id)
+
+    fun setPlayed(id: Int, value: Boolean) {
+        if (value) played[id] = true else played.remove(id)
+        sp.edit().putString("played", played.keys.joinToString(",")).apply()
+    }
+
     fun savePosition(id: Int, pos: Long, dur: Long) {
         val finished = dur > 0 && pos > dur - 15_000
         sp.edit().putLong("p$id", if (finished || pos < 5_000) 0L else pos).apply()
+        if (finished && !isPlayed(id)) setPlayed(id, true)
     }
 
     fun markFinished(id: Int) {
         sp.edit().putLong("p$id", 0L).apply()
+        if (!isPlayed(id)) setPlayed(id, true)
+    }
+
+    // ---------- playlists ----------
+
+    private fun writePlaylists() {
+        val a = JSONArray()
+        playlists.forEach { p ->
+            val eps = JSONArray()
+            p.eps.forEach { eps.put(episodeJson(it)) }
+            a.put(JSONObject().put("name", p.name).put("eps", eps))
+        }
+        sp.edit().putString("playlists", a.toString()).apply()
+    }
+
+    fun createPlaylist(name: String): Boolean {
+        val n = name.trim()
+        if (n.isEmpty() || playlists.any { it.name.equals(n, ignoreCase = true) }) return false
+        playlists.add(Playlist(n, emptyList()))
+        writePlaylists()
+        return true
+    }
+
+    fun addToPlaylist(name: String, ep: Episode) {
+        val i = playlists.indexOfFirst { it.name.equals(name.trim(), ignoreCase = true) }
+        if (i < 0) return
+        val p = playlists[i]
+        if (p.eps.any { it.id == ep.id }) return
+        playlists[i] = p.copy(eps = p.eps + ep)
+        writePlaylists()
+    }
+
+    fun removeFromPlaylist(name: String, id: Int) {
+        val i = playlists.indexOfFirst { it.name == name }
+        if (i < 0) return
+        val p = playlists[i]
+        playlists[i] = p.copy(eps = p.eps.filter { it.id != id })
+        writePlaylists()
+    }
+
+    fun deletePlaylist(name: String) {
+        playlists.removeAll { it.name == name }
+        writePlaylists()
     }
 
     // ---------- downloads ----------
@@ -117,6 +204,16 @@ object Store {
         val d = downloads.firstOrNull { it.ep.id == id && it.done } ?: return null
         val f = File(d.path)
         return if (f.exists() && f.length() > 0) f else null
+    }
+
+    fun downloadBytes(): Long {
+        var total = 0L
+        for (d in downloads) {
+            if (!d.done) continue
+            val f = File(d.path)
+            if (f.exists()) total += f.length()
+        }
+        return total
     }
 
     suspend fun download(ep: Episode): String {
@@ -146,6 +243,11 @@ object Store {
         try { File(entry.path).delete() } catch (e: Exception) { }
         downloads.removeAll { it.dmId == entry.dmId }
         writeDownloads()
+    }
+
+    /** Removes every finished download that matches [test]. */
+    fun removeDownloads(test: (DownloadEntry) -> Boolean) {
+        for (d in downloads.filter { it.done && test(it) }) removeDownload(d)
     }
 
     /** Checks Android's download manager and updates our list. */

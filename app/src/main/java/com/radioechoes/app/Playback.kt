@@ -4,7 +4,9 @@ import android.content.ComponentName
 import android.content.Context
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
@@ -15,6 +17,7 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import kotlinx.coroutines.CoroutineScope
@@ -43,7 +46,12 @@ object Playback {
         private set
     var speed by mutableFloatStateOf(1f)
         private set
+    var queueIndex by mutableIntStateOf(0)
+        private set
+    val queue = mutableStateListOf<Episode>()
+
     var sleepEndAt by mutableLongStateOf(0L)
+    var sleepAtEnd by mutableStateOf(false)
     var message by mutableStateOf<String?>(null)
 
     private val listener = object : Player.Listener {
@@ -54,6 +62,16 @@ object Playback {
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             applyItem(mediaItem)
+            controller?.let { refreshQueue(it) }
+            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && sleepAtEnd) {
+                sleepAtEnd = false
+                controller?.pause()
+                message = "Sleep timer: paused at the end of the episode. Good night!"
+            }
+        }
+
+        override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+            controller?.let { refreshQueue(it) }
         }
 
         override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
@@ -61,7 +79,10 @@ object Playback {
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
-            if (playbackState == Player.STATE_ENDED) current?.let { Store.markFinished(it.id) }
+            if (playbackState == Player.STATE_ENDED) {
+                current?.let { Store.markFinished(it.id) }
+                sleepAtEnd = false
+            }
         }
 
         override fun onPlayerError(error: PlaybackException) {
@@ -80,10 +101,13 @@ object Playback {
                 controller = c
                 c.addListener(listener)
                 applyItem(c.currentMediaItem)
+                refreshQueue(c)
                 isPlaying = c.isPlaying
                 speed = c.playbackParameters.speed
+                val hadPending = pending != null
                 pending?.invoke()
                 pending = null
+                if (!hadPending && c.mediaItemCount == 0) restoreLast(c)
             } catch (e: Exception) {
                 message = "Could not start the player: ${e.message}"
             }
@@ -92,21 +116,44 @@ object Playback {
         startLoop()
     }
 
+    /** Puts the last episode back in the player (paused) so you can carry on where you left off. */
+    private fun restoreLast(c: MediaController) {
+        val ep = Store.history.firstOrNull() ?: return
+        val pos = Store.position(ep.id)
+        if (pos < 30_000) return
+        queueMap[ep.id] = ep
+        c.setMediaItems(listOf(ep.toMediaItem()), 0, pos)
+        applyItem(c.currentMediaItem)
+    }
+
+    private fun episodeOf(item: MediaItem): Episode {
+        val id = item.mediaId.toIntOrNull() ?: 0
+        return queueMap[id] ?: Episode(
+            id,
+            item.mediaMetadata.title?.toString().orEmpty(),
+            item.mediaMetadata.artist?.toString().orEmpty()
+        )
+    }
+
     private fun applyItem(item: MediaItem?) {
         if (item == null) {
             hasMedia = false
             current = null
             return
         }
-        val id = item.mediaId.toIntOrNull() ?: return
-        val ep = queueMap[id] ?: Episode(
-            id,
-            item.mediaMetadata.title?.toString().orEmpty(),
-            item.mediaMetadata.artist?.toString().orEmpty()
-        )
+        if (item.mediaId.toIntOrNull() == null) return
+        val ep = episodeOf(item)
         current = ep
         hasMedia = true
         Store.addHistory(ep)
+    }
+
+    private fun refreshQueue(c: MediaController) {
+        val list = ArrayList<Episode>()
+        for (i in 0 until c.mediaItemCount) list.add(episodeOf(c.getMediaItemAt(i)))
+        queue.clear()
+        queue.addAll(list)
+        queueIndex = c.currentMediaItemIndex
     }
 
     private fun Episode.toMediaItem(): MediaItem = MediaItem.Builder()
@@ -143,7 +190,12 @@ object Playback {
 
     fun toggle() {
         val c = controller ?: return
-        if (c.isPlaying) c.pause() else c.play()
+        if (c.isPlaying) {
+            c.pause()
+        } else {
+            if (c.playbackState == Player.STATE_IDLE) c.prepare()
+            c.play()
+        }
     }
 
     fun seekTo(ms: Long) { controller?.seekTo(ms.coerceAtLeast(0)) }
@@ -162,8 +214,53 @@ object Playback {
 
     fun changeSpeed(s: Float) { controller?.setPlaybackParameters(PlaybackParameters(s)) }
 
+    // ---------- queue ----------
+
+    fun addToQueue(ep: Episode, playNext: Boolean) {
+        val c = controller
+        if (c == null || c.mediaItemCount == 0) {
+            play(listOf(ep), 0)
+            return
+        }
+        queueMap[ep.id] = ep
+        val item = ep.toMediaItem()
+        if (playNext) c.addMediaItem(c.currentMediaItemIndex + 1, item) else c.addMediaItem(item)
+        message = if (playNext) "Will play next" else "Added to the queue"
+    }
+
+    fun jumpTo(index: Int) {
+        val c = controller ?: return
+        c.seekTo(index, 0L)
+        if (c.playbackState == Player.STATE_IDLE) c.prepare()
+        c.play()
+    }
+
+    fun removeFromQueue(index: Int) {
+        val c = controller ?: return
+        if (index in 0 until c.mediaItemCount) c.removeMediaItem(index)
+    }
+
+    fun moveInQueue(from: Int, to: Int) {
+        val c = controller ?: return
+        if (from in 0 until c.mediaItemCount && to in 0 until c.mediaItemCount) c.moveMediaItem(from, to)
+    }
+
+    fun clearUpcoming() {
+        val c = controller ?: return
+        val from = c.currentMediaItemIndex + 1
+        if (from < c.mediaItemCount) c.removeMediaItems(from, c.mediaItemCount)
+    }
+
+    // ---------- sleep timer ----------
+
     fun setSleep(minutes: Int) {
+        sleepAtEnd = false
         sleepEndAt = if (minutes <= 0) 0L else System.currentTimeMillis() + minutes * 60_000L
+    }
+
+    fun setSleepAtEnd() {
+        sleepEndAt = 0L
+        sleepAtEnd = true
     }
 
     fun stop() {
@@ -175,6 +272,7 @@ object Playback {
         hasMedia = false
         current = null
         isPlaying = false
+        sleepAtEnd = false
     }
 
     private fun saveProgress(c: MediaController) {

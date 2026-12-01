@@ -24,3 +24,5 @@ data class Page(val episodes: List<Episode>, val series: List<SeriesItem>)
 data class DownloadEntry(val ep: Episode, val dmId: Long, val path: String, val done: Boolean = false)
 
 data class PlayInfo(val ep: Episode, val mp3: String)
+
+data class Playlist(val name: String, val eps: List<Episode>)
