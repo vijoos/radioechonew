@@ -160,7 +160,7 @@ object Playback {
         if (c.currentPosition > 5_000 || !c.hasPreviousMediaItem()) c.seekTo(0) else c.seekToPreviousMediaItem()
     }
 
-    fun setSpeed(s: Float) { controller?.setPlaybackParameters(PlaybackParameters(s)) }
+    fun changeSpeed(s: Float) { controller?.setPlaybackParameters(PlaybackParameters(s)) }
 
     fun setSleep(minutes: Int) {
         sleepEndAt = if (minutes <= 0) 0L else System.currentTimeMillis() + minutes * 60_000L
