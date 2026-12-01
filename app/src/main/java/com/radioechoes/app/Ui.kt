@@ -766,7 +766,7 @@ fun PlayerScreen() {
                     }
                     DropdownMenu(expanded = speedMenu, onDismissRequest = { speedMenu = false }) {
                         listOf(0.75f, 1f, 1.25f, 1.5f, 2f).forEach { s ->
-                            DropdownMenuItem(text = { Text("${s}x") }, onClick = { Playback.setSpeed(s); speedMenu = false })
+                            DropdownMenuItem(text = { Text("${s}x") }, onClick = { Playback.changeSpeed(s); speedMenu = false })
                         }
                     }
                 }
