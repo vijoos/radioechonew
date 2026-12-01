@@ -73,7 +73,7 @@ object Store {
         sp.edit().putInt("theme", mode).apply()
     }
 
-    fun setTextScale(scale: Float) {
+    fun changeTextScale(scale: Float) {
         textScale = scale
         sp.edit().putFloat("textScale", scale).apply()
     }
