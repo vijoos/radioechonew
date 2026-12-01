@@ -1052,7 +1052,7 @@ fun SettingsScreen() {
         ChoiceRow(
             listOf("Normal", "Large", "Extra large"),
             when { Store.textScale >= 1.25f -> 2; Store.textScale >= 1.1f -> 1; else -> 0 }
-        ) { i -> Store.setTextScale(listOf(1f, 1.15f, 1.3f)[i]) }
+        ) { i -> Store.changeTextScale(listOf(1f, 1.15f, 1.3f)[i]) }
         SectionTitle("Storage")
         Text(
             "Downloads use ${fmtBytes(bytes)} on this phone. Manage them in Library > Downloads.",
